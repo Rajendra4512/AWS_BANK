@@ -15,7 +15,8 @@ enterprise_enhancement_logs/
 ui_modernization_logs/
 admin_login_fix_logs/
 aws_login_deployment_logs/
-learning_academy_hardening_logs/
+learning_academy_hardening_logs/*
+!learning_academy_hardening_logs/curriculum/
 learning_lab_enhancement_logs/
 .archify/
 app/learning_diagrams/*.json
