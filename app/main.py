@@ -5,13 +5,14 @@ from datetime import datetime, timezone
 import numpy as np
 import joblib
 from fastapi import FastAPI, HTTPException, Depends, Request, Response, UploadFile, File
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, FileResponse
 from pydantic import BaseModel, Field
 from sklearn.datasets import make_classification
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import precision_score, recall_score, f1_score, average_precision_score, confusion_matrix
 from sklearn.model_selection import train_test_split
 from .artifacts import ArtifactStore
+from .learning_content import AUTHORED_LESSONS, MODULE_CATALOG
 
 DATA = Path(os.getenv('AWS_BANK_DATA_DIR','data')); DATA.mkdir(parents=True,exist_ok=True)
 ART = Path(os.getenv('AWS_BANK_ARTIFACT_DIR','artifacts')); ART.mkdir(parents=True,exist_ok=True)
@@ -59,6 +60,8 @@ def init():
    c.execute('INSERT INTO users VALUES(?,?,?,1)',(os.getenv('AWS_BANK_BOOTSTRAP_ADMIN','admin'),password_hash(pwd),'admin'))
   for slug,title,content in LESSONS:
    c.execute('INSERT OR IGNORE INTO lessons VALUES(?,?,?,?)',(slug,title,content,now()))
+  for slug,title,content in AUTHORED_LESSONS:
+   c.execute('INSERT OR IGNORE INTO lessons VALUES(?,?,?,?)',(slug,title,content,now()))
   c.execute("INSERT OR IGNORE INTO settings VALUES('drift_threshold','0.2')")
 
 LESSONS=[
@@ -103,6 +106,9 @@ def principal(request:Request):
  return dict(r)
 def admin(u=Depends(principal)):
  if u['role'] not in ('admin','bank_admin','super_admin'):raise HTTPException(403,'Administrator role required')
+ return u
+def staff(u=Depends(principal)):
+ if u['role'] not in ('admin','bank_admin','super_admin','bank_officer','risk_analyst','mlops_operator','governance_officer'):raise HTTPException(403,'Staff or administrator role required')
  return u
 @app.post('/api/login')
 def login(x:Credentials,request:Request,response:Response):
@@ -200,13 +206,24 @@ def set_user_role(username:str,x:RoleUpdate,u=Depends(admin)):
   c.execute('DELETE FROM sessions WHERE username=?',(username,))
  audit(u['username'],'user.role.update',{'username':username,'role':x.role});return {'username':username,'role':x.role,'relogin_required':True}
 @app.get('/api/lessons')
-def lessons(u=Depends(principal)):
+def lessons(u=Depends(admin)):
  with db() as c:return [dict(x) for x in c.execute('SELECT slug,title,content,updated FROM lessons ORDER BY slug')]
+@app.get('/api/learning/catalog')
+def learning_catalog(u=Depends(admin)):
+ return MODULE_CATALOG
+LEARNING_DIAGRAMS={'learning-access-workflow':'learning-access-workflow.html','case-review-workflow':'case-review-workflow.html','model-lifecycle-workflow':'model-lifecycle-workflow.html','llm-rag-workflow':'llm-rag-workflow.html','system-architecture':'system-architecture.html'}
+@app.get('/api/learning/diagrams/{diagram_id}')
+def learning_diagram(diagram_id:str,u=Depends(admin)):
+ filename=LEARNING_DIAGRAMS.get(diagram_id)
+ if not filename:raise HTTPException(404,'Unknown lesson diagram')
+ path=Path(__file__).parent/'learning_diagrams'/filename
+ if not path.is_file():raise HTTPException(404,'Lesson diagram is unavailable')
+ return FileResponse(path,media_type='text/html',headers={'Content-Security-Policy':"default-src 'self' data: blob:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"})
 @app.get('/api/learning/progress')
-def learning_progress(u=Depends(principal)):
+def learning_progress(u=Depends(admin)):
  with db() as c:return [dict(x) for x in c.execute('SELECT slug,completed,last_visited,exercise_status,updated FROM learning_progress WHERE username=? ORDER BY slug',(u['username'],))]
 @app.put('/api/learning/progress/{slug}')
-def update_learning_progress(slug:str,x:LearningProgress,u=Depends(principal)):
+def update_learning_progress(slug:str,x:LearningProgress,u=Depends(admin)):
  with db() as c:
   if not c.execute('SELECT 1 FROM lessons WHERE slug=?',(slug,)).fetchone():raise HTTPException(404,'Unknown lesson')
   c.execute('INSERT INTO learning_progress(username,slug,completed,last_visited,exercise_status,updated) VALUES(?,?,?,?,?,?) ON CONFLICT(username,slug) DO UPDATE SET completed=excluded.completed,last_visited=excluded.last_visited,exercise_status=excluded.exercise_status,updated=excluded.updated',(u['username'],slug,int(x.completed),now(),x.exercise_status,now()))
@@ -257,7 +274,7 @@ def train(u=Depends(admin)):
   audit(u['username'],'model.train',{'version':version,'tracking':tracking});return {'version':version,'status':'candidate','metrics':metrics,'mlflow':tracking}
  finally:lock.release()
 @app.get('/api/models')
-def models(u=Depends(principal)):
+def models(u=Depends(staff)):
  with db() as c:return [{**dict(x),'metrics':json.loads(x['metrics'])} for x in c.execute('SELECT * FROM models ORDER BY version DESC')]
 
 def _promotion_evidence(c, version, created):
@@ -337,7 +354,7 @@ def rollback(version:int,u=Depends(admin)):
  audit(u['username'],'model.rollback',{'version':version,'previous_version':previous,'approval':'historical_model.promote'})
  return {'active_version':version,'previous_version':previous}
 @app.post('/api/score')
-def score(x:Tx,u=Depends(principal)):
+def score(x:Tx,u=Depends(staff)):
  with db() as c:r=c.execute("SELECT version FROM models WHERE status='active'").fetchone()
  if not r:raise HTTPException(409,'Admin must train and promote a model first')
  model=ArtifactStore(ART).load(r['version'])
@@ -362,8 +379,49 @@ def drift_check(shift:float=0.8,u=Depends(admin)):
  audit(u['username'],'drift.check',{'psi':value,'flag':flag})
  return {'psi':round(value,4),'alert':flag,'threshold':threshold,'feature':'amount','next_action':'Review labeled performance and candidate retraining' if flag else 'Continue monitoring'}
 @app.get('/api/drift')
-def drift_history(u=Depends(principal)):
+def drift_history(u=Depends(staff)):
  with db() as c:return [{**dict(r),'details':json.loads(r['details'])} for r in c.execute('SELECT * FROM drift ORDER BY id DESC LIMIT 30')]
+@app.get('/api/admin/realtime/overview')
+def realtime_overview(u=Depends(staff)):
+ from .genai import ollama_health
+ with db() as c:
+  models_rows=[{**dict(x),'metrics':json.loads(x['metrics'])} for x in c.execute('SELECT * FROM models ORDER BY version DESC')]
+  active_model=next((m for m in models_rows if m['status']=='active'),None)
+  drift_row=c.execute('SELECT * FROM drift ORDER BY id DESC LIMIT 1').fetchone()
+  latest_drift={**dict(drift_row),'details':json.loads(drift_row['details'])} if drift_row else None
+  threshold_row=c.execute("SELECT value FROM settings WHERE key='drift_threshold'").fetchone()
+  drift_threshold=float(threshold_row['value']) if threshold_row else 0.2
+  pred_stats=c.execute('SELECT COUNT(*) AS total, SUM(CASE WHEN score>=0.5 THEN 1 ELSE 0 END) AS flagged FROM predictions').fetchone()
+  recent_preds=[{**dict(r),'features':json.loads(r['features'])} for r in c.execute('SELECT id,ts,version,features,score FROM predictions ORDER BY id DESC LIMIT 10')]
+  audit_rows=[dict(x) for x in c.execute('SELECT * FROM audit ORDER BY id DESC LIMIT 12')]
+  try:
+   acct_stats=c.execute('SELECT COUNT(*) AS accounts, COALESCE(SUM(balance_minor),0) AS total_balance_minor FROM accounts').fetchone()
+   cust_count=c.execute('SELECT COUNT(*) AS cnt FROM customers').fetchone()['cnt']
+   open_sr=c.execute("SELECT COUNT(*) AS cnt FROM service_requests WHERE status IN ('open','in_progress')").fetchone()['cnt']
+   recent_tx=[dict(r) for r in c.execute("SELECT l.id,l.transaction_ref,l.amount_minor,l.balance_after_minor,l.description,l.actor,l.created,a.account_number FROM ledger_entries l JOIN accounts a ON a.id=l.account_id WHERE l.direction='debit' ORDER BY l.id DESC LIMIT 10")]
+  except sqlite3.OperationalError:
+   acct_stats={'accounts':0,'total_balance_minor':0};cust_count=0;open_sr=0;recent_tx=[]
+  try:
+   pending_cases=c.execute("SELECT COUNT(*) AS cnt FROM cases WHERE status='pending'").fetchone()['cnt']
+   total_cases=c.execute('SELECT COUNT(*) AS cnt FROM cases').fetchone()['cnt']
+   recent_cases=[dict(r) for r in c.execute('SELECT id,ts,domain,reason,status,requester,reviewer FROM cases ORDER BY id DESC LIMIT 6')]
+   llm_cfg={r['key']:r['value'] for r in c.execute('SELECT key,value FROM llm_config')}
+   recent_llm=[{**dict(r),'payload':json.loads(r['payload'])} for r in c.execute("SELECT id,ts,actor,payload FROM domain_events WHERE domain='llmops' AND kind='query' ORDER BY id DESC LIMIT 10")]
+   eval_row=c.execute('SELECT id,ts,actor,suite,results FROM evaluations ORDER BY id DESC LIMIT 1').fetchone()
+   latest_eval={**dict(eval_row),'results':json.loads(eval_row['results'])} if eval_row else None
+  except sqlite3.OperationalError:
+   pending_cases=0;total_cases=0;recent_cases=[];llm_cfg={};recent_llm=[];latest_eval=None
+ return {
+  'ts':now(),
+  'banking':{'total_balance_minor':acct_stats['total_balance_minor'],'account_count':acct_stats['accounts'],'customer_count':cust_count,'open_service_requests':open_sr,'recent_transfers':recent_tx},
+  'models':{'total':len(models_rows),'active':active_model,'all':models_rows[:6]},
+  'drift':{'latest':latest_drift,'threshold':drift_threshold},
+  'cases':{'pending':pending_cases,'total':total_cases,'recent':recent_cases},
+  'predictions':{'total':pred_stats['total'] or 0,'flagged':pred_stats['flagged'] or 0,'recent':recent_preds},
+  'llm':{'provider':llm_cfg.get('provider','offline'),'model_identifier':llm_cfg.get('model_identifier','curated-rule-v1'),'ollama':ollama_health(),'recent_queries':recent_llm},
+  'evals':{'latest':({'id':latest_eval['id'],'ts':latest_eval['ts'],'suite':latest_eval['suite'],'pass_rate':latest_eval['results'].get('pass_rate'),'ml_status':(latest_eval['results'].get('ml_model_eval') or {}).get('status')} if latest_eval else None)},
+  'audit':audit_rows,
+ }
 @app.get('/api/admin/audit')
 def audit_log(u=Depends(admin)):
  with db() as c:return [dict(x) for x in c.execute('SELECT * FROM audit ORDER BY id DESC LIMIT 100')]

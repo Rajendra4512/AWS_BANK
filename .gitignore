@@ -13,6 +13,15 @@ logs/*
 enterprise_banking_ai_logs/
 enterprise_enhancement_logs/
 ui_modernization_logs/
+admin_login_fix_logs/
+aws_login_deployment_logs/
+learning_academy_hardening_logs/*
+!learning_academy_hardening_logs/curriculum/
+learning_lab_enhancement_logs/
+.archify/
+app/learning_diagrams/*.json
+app/learning_diagrams/*.source-refresh/
+app/learning_diagrams/*.review-*/
 *.log
 
 # Local dependencies and caches
@@ -67,3 +76,6 @@ wheel-verification/
 .env
 .env.*
 !.env.example
+# Terraform plans and temporary backups
+**/tfplan*
+**/user_data.sh.tftpl.backup_*

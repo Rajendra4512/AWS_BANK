@@ -16,6 +16,11 @@ services:
       AWS_BANK_BOOTSTRAP_PASSWORD: ${AWS_BANK_BOOTSTRAP_PASSWORD:?Set bootstrap password in .env}
       AWS_BANK_SESSION_SECRET: ${AWS_BANK_SESSION_SECRET:?Set session secret in .env}
       AWS_BANK_ENABLE_MLFLOW: ${AWS_BANK_ENABLE_MLFLOW:-false}
+      AWS_BANK_DEFAULT_LLM_PROVIDER: ${AWS_BANK_DEFAULT_LLM_PROVIDER:-ollama}
+      AWS_BANK_OLLAMA_URL: ${AWS_BANK_OLLAMA_URL:-http://host.docker.internal:11434}
+      AWS_BANK_OLLAMA_MODEL: ${AWS_BANK_OLLAMA_MODEL:-qwen2.5:3b-instruct-q8_0}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - ./data:/srv/data
       - ./artifacts:/srv/artifacts

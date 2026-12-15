@@ -204,9 +204,111 @@ def _owns_account(c, account_id, u):
     return row
 
 
+def _ensure_customer_account(c, u):
+    if _staff(u):
+        return
+    existing = c.execute("SELECT id FROM customers WHERE owner_username=?", (u["username"],)).fetchone()
+    if existing:
+        return
+    slug = "".join(ch for ch in u["username"].upper() if ch.isalnum())[:10] or "USER"
+    suffix = uuid.uuid4().hex[:6].upper()
+    ref = f"SYN-CUST-{slug}-{suffix}"
+    acct_num = f"SYN-{int(time.time()) % 100000:05d}{suffix[:3]}"
+    display = u["username"].replace(".", " ").replace("_", " ").replace("-", " ").title()
+    _seed_customer(c, ref, display, u["username"], acct_num, "savings", 5_000_000)
+
+
+def _evaluate_transfer_risk(c, username, amount_minor, description, from_account_id, to_account_id, tx_ref):
+    amount_major = amount_minor / 100.0
+    hour = datetime.now(timezone.utc).hour
+    velocity = c.execute(
+        "SELECT COUNT(*) FROM ledger_entries WHERE account_id=? AND direction='debit'",
+        (from_account_id,),
+    ).fetchone()[0]
+    desc_lower = (description or "").lower()
+    high_risk_kw = any(k in desc_lower for k in ("crypto", "offshore", "urgent", "wire", "high-risk", "foreign", "international"))
+    merchant_risk = 0.78 if high_risk_kw else (0.55 if amount_major >= 10000 else 0.15)
+    geo_distance = 950.0 if high_risk_kw else (320.0 if amount_major >= 10000 else 18.0)
+
+    fraud_prob = None
+    flagged = False
+    model_version = None
+    try:
+        active = c.execute("SELECT version FROM models WHERE status='active' ORDER BY version DESC LIMIT 1").fetchone()
+        if active is not None:
+            from .artifacts import ArtifactStore
+            import numpy as np
+
+            art_dir = Path(os.getenv("AWS_BANK_ARTIFACT_DIR", "artifacts"))
+            store = ArtifactStore(art_dir)
+            if store.exists(active["version"]):
+                model = store.load(active["version"])
+                features = [float(amount_major), int(hour), float(velocity), float(merchant_risk), float(geo_distance)]
+                fraud_prob = round(float(model.predict_proba(np.array([features]))[0, 1]), 5)
+                flagged = fraud_prob >= 0.5
+                model_version = active["version"]
+                c.execute(
+                    "INSERT INTO predictions(ts,version,features,score) VALUES(?,?,?,?)",
+                    (stamp(), model_version, json.dumps(features), fraud_prob),
+                )
+    except Exception:
+        pass
+
+    aml_signals = []
+    if amount_major >= 10000:
+        aml_signals.append("large_transaction")
+    if velocity >= 8:
+        aml_signals.append("high_velocity")
+    if high_risk_kw:
+        aml_signals.append("cross_border_risk")
+
+    case_id = None
+    if flagged or aml_signals:
+        signals = list(aml_signals)
+        if flagged:
+            signals.insert(0, f"ml_fraud_score:{fraud_prob}")
+        try:
+            payload = json.dumps({
+                "transaction_ref": tx_ref,
+                "from_account_id": from_account_id,
+                "to_account_id": to_account_id,
+                "amount_minor": amount_minor,
+                "amount": amount_major,
+                "description": description,
+                "fraud_probability": fraud_prob,
+                "model_version": model_version,
+                "aml_signals": aml_signals,
+            })
+            cur = c.execute(
+                "INSERT INTO cases(ts,domain,reason,payload,status,requester) VALUES(?,?,?,?,?,?)",
+                (stamp(), "aml" if aml_signals else "fraud", ",".join(signals), payload, "pending", username),
+            )
+            case_id = cur.lastrowid
+            c.execute(
+                "INSERT INTO domain_events(ts,domain,actor,kind,payload) VALUES(?,?,?,?,?)",
+                (stamp(), "fraud_aml", username, "transfer.flagged", payload),
+            )
+            c.execute(
+                "INSERT INTO banking_notifications(username,message,created) VALUES(?,?,?)",
+                (username, f"Transfer {tx_ref} flagged for risk review (Case #{case_id})", stamp()),
+            )
+        except sqlite3.OperationalError:
+            pass
+
+    return {
+        "status": "review_required" if (flagged or aml_signals) else "cleared",
+        "fraud_probability": fraud_prob,
+        "flagged": flagged,
+        "model_version": model_version,
+        "aml_signals": aml_signals,
+        "case_id": case_id,
+    }
+
+
 @router.get("/summary")
 def summary(u=Depends(principal)):
     with connection() as c:
+        _ensure_customer_account(c, u)
         params = () if _admin(u) else (u["username"],)
         where = "" if _admin(u) else " WHERE c.owner_username=?"
         accounts = [dict(r) for r in c.execute("SELECT a.id,a.account_number,a.kind,a.currency,a.balance_minor,a.status,c.display_name,c.owner_username FROM accounts a JOIN customers c ON c.id=a.customer_id" + where + " ORDER BY a.id", params)]
@@ -236,6 +338,7 @@ def statement(account_id: int, u=Depends(principal)):
 @router.get("/profile")
 def profile(u=Depends(principal)):
     with connection() as c:
+        _ensure_customer_account(c, u)
         row = c.execute("SELECT customer_ref,display_name,owner_username,status,created FROM customers WHERE owner_username=?", (u["username"],)).fetchone()
         return {"identity": u, "customer": dict(row) if row else None, "simulated": True}
 
@@ -314,9 +417,11 @@ def transfer(x: Transfer, u=Depends(principal)):
             c.execute("UPDATE accounts SET balance_minor=? WHERE id=?", (destination_after, destination["id"]))
             c.execute("INSERT INTO ledger_entries(transaction_ref,account_id,direction,amount_minor,balance_after_minor,description,counterparty_account_id,actor,created) VALUES(?,?,?,?,?,?,?,?,?)", (ref, source["id"], "debit", x.amount_minor, source_after, x.description, destination["id"], u["username"], ts))
             c.execute("INSERT INTO ledger_entries(transaction_ref,account_id,direction,amount_minor,balance_after_minor,description,counterparty_account_id,actor,created) VALUES(?,?,?,?,?,?,?,?,?)", (ref, destination["id"], "credit", x.amount_minor, destination_after, x.description, source["id"], u["username"], ts))
-            result = {"transaction_ref": ref, "status": "posted", "from_account_id": source["id"], "to_account_id": destination["id"], "amount_minor": x.amount_minor, "currency": source["currency"], "simulated": True}
+            risk = _evaluate_transfer_risk(c, u["username"], x.amount_minor, x.description, source["id"], destination["id"], ref)
+            result = {"transaction_ref": ref, "status": "posted", "from_account_id": source["id"], "to_account_id": destination["id"], "amount_minor": x.amount_minor, "currency": source["currency"], "simulated": True, "risk_assessment": risk}
             c.execute("INSERT INTO banking_idempotency(idempotency_key,actor,response_json,created) VALUES(?,?,?,?)", (x.idempotency_key, u["username"], json.dumps(result), ts))
             c.execute("INSERT INTO banking_notifications(username,message,created) VALUES(?,?,?)", (source["owner_username"], f"Transfer {ref} posted", ts))
+            _audit(c, u["username"], "banking.transfer", {"transaction_ref": ref, "from_account_id": source["id"], "to_account_id": destination["id"], "amount_minor": x.amount_minor, "risk_status": risk["status"], "case_id": risk["case_id"]})
             return result
         except HTTPException:
             c.rollback()
@@ -396,6 +501,19 @@ def staff_reconciliation(u=Depends(principal)):
             ledger_net=c.execute("SELECT COALESCE(SUM(CASE WHEN direction='credit' THEN amount_minor ELSE -amount_minor END),0) AS net FROM ledger_entries WHERE account_id=?", (account["id"],)).fetchone()["net"]
             rows.append({"account_id":account["id"],"account_number":account["account_number"],"currency":account["currency"],"balance_minor":account["balance_minor"],"ledger_net_minor":ledger_net,"matched":account["balance_minor"]==ledger_net})
         return {"accounts":rows,"all_matched":all(row["matched"] for row in rows),"simulated":True}
+
+
+@router.get("/staff/transfers")
+def staff_transfers(u=Depends(principal)):
+    if not _staff(u):
+        raise HTTPException(403, "Staff access required")
+    with connection() as c:
+        return [
+            dict(r)
+            for r in c.execute(
+                "SELECT l.id,l.transaction_ref,l.account_id,a.account_number,l.counterparty_account_id,l.direction,l.amount_minor,l.balance_after_minor,l.description,l.actor,l.created FROM ledger_entries l JOIN accounts a ON a.id=l.account_id ORDER BY l.id DESC LIMIT 50"
+            )
+        ]
 
 
 @router.get("/notifications")

@@ -29,22 +29,35 @@ for attempt in {1..30}; do
 done
 systemctl is-active --quiet docker || die "Docker daemon did not become ready"
 
-VOLUME_SUFFIX="$${DATA_VOLUME_ID#vol}"
+VOLUME_SUFFIX="$${DATA_VOLUME_ID#vol-}"
 VOLUME_WAIT_ATTEMPTS=60
 VOLUME_WAIT_SECONDS=2
 
 resolve_data_volume() {
   DEVICE_LINKS=()
-  mapfile -t DEVICE_LINKS < <(find /dev/disk/by-id -maxdepth 1 -type l -name "*$${VOLUME_SUFFIX}*" -print 2>/dev/null)
-  if [[ $${#DEVICE_LINKS[@]} -ne 1 ]]; then
-    DEVICE_LINKS=()
+  local candidate resolved serial
+  local -A unique_devices=()
+  # All /dev/disk/by-id aliases must collapse to one physical disk.
+  while IFS= read -r candidate; do
+    [[ -L "$candidate" ]] || continue
+    resolved=$(readlink -f "$candidate") || continue
+    [[ -b "$resolved" ]] || continue
+    unique_devices["$resolved"]=1
+  done < <(find /dev/disk/by-id -maxdepth 1 -type l -name "*$${VOLUME_SUFFIX}*" -print 2>/dev/null)
+
+  # If no by-id match, compare the normalized EBS serial on whole disks.
+  if [[ $${#unique_devices[@]} -eq 0 ]]; then
     for candidate in /dev/nvme*n1 /dev/xvd*; do
       [[ -b "$candidate" ]] || continue
-      serial=$(udevadm info --query=property --name="$candidate" 2>/dev/null | awk -F= '$1 == "ID_SERIAL" {print $2}')
-      [[ "$serial" == *"$VOLUME_SUFFIX"* ]] && DEVICE_LINKS+=("$candidate")
+      serial=$(lsblk -dn -o SERIAL "$candidate" 2>/dev/null | tr -d '[:space:]-')
+      [[ "$serial" == "vol$VOLUME_SUFFIX" ]] && unique_devices["$candidate"]=1
     done
   fi
-  [[ $${#DEVICE_LINKS[@]} -eq 1 ]]
+  if [[ $${#unique_devices[@]} -eq 1 ]]; then
+    DEVICE_LINKS=("$${!unique_devices[@]}")
+    return 0
+  fi
+  return 1
 }
 
 for ((attempt=1; attempt<=VOLUME_WAIT_ATTEMPTS; attempt++)); do
