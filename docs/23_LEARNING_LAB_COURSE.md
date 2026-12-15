@@ -45,6 +45,21 @@ Each lesson has a source anchor, a runnable or inspectable exercise, expected ev
 
 For each lesson, the instructor or learner records: objective, prerequisites, terminology, architecture placement, inputs, processing, outputs, source files, classes/functions, configuration, commands, expected output, tests, debugging, failure scenarios, security, scalability, performance, cost, alternatives, trade-offs, exercise result, knowledge check, interview question, and official reference links. A lesson is marked `passed` only after its evidence is reviewed.
 
+## Technical-first sequence in the runtime Academy
+
+The application-backed course is a reading path through 15 ordered modules. The AWS_BANK code is used as a concrete case study in each technical topic; it is not a claim that every production service named in the lesson is already connected.
+
+1. **Architecture foundations:** define task, consequence, data classification, module contract, baseline, acceptance gates, and prohibited actions before selecting technology.
+2. **ML selection and evaluation:** compare rules and model families; prevent leakage; choose temporal splits; interpret precision, recall, PR-AUC and calibration; set thresholds from costs and review capacity.
+3. **MLOps and MLflow:** version data/code/environment; record experiment runs, parameters, metrics and artifacts; distinguish MLflow Tracking/Model Registry from the app’s SQLite state; govern promotion, monitoring and rollback.
+4. **LLM foundations and selection:** compare model candidates against a fixed task set for grounded quality, latency, privacy/residency, context fit, availability, quota, cost per accepted answer and operations. Explain model-specific `maxTokens`, `temperature`, `topP`, and context limits. Trace the current app’s fixed `offline_answer` branches and explain that no model is called by default.
+5. **Grounding and RAG:** enforce retrieval ACLs before prompt construction; label retrieved text as untrusted; cite evidence; abstain when support is weak; evaluate Recall@K/MRR separately from answer grounding and citation validity. The current app’s RAG is lexical and offline: no-hit abstention is implemented, while any positive lexical overlap can still return a weak citation; it does not generate or validate an LLM answer.
+6. **LLMOps and Bedrock reference integration:** version provider/model/region/prompt/corpus/parameters/guardrail together; evaluate quality and service telemetry; bound tokens, retries, concurrency and spend; describe temporary IAM credentials, Bedrock Runtime Converse, a versioned Guardrail, `bedrock:InvokeModel`, model access/quotas, rollout, monitoring and rollback. The current app does not invoke Bedrock; temperature zero, keyword `grounded` tagging, and fixed security strings are not factuality controls.
+7. **AWS and Terraform:** explain the actual EC2 preparation resources and inspect `init → plan → reviewed apply`; compare them with the separate future ECS/Fargate + private subnets + ALB/WAF + RDS target. Terraform is not applied by the lab. No cloud resources are created by exercises.
+8. **Security, governance and interview practice:** keep authorization outside models, use least privilege and data minimization, test prompt injection and cross-tenant leakage, require human approval for sensitive actions, protect telemetry/state, and answer architecture questions with implementation evidence and explicit limitations.
+
+Official references embedded in the relevant runtime lessons include [Bedrock Converse](https://docs.aws.amazon.com/bedrock/latest/userguide/conversation-inference.html), [Bedrock inference parameters](https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters.html), [Bedrock Guardrails with Converse](https://docs.aws.amazon.com/bedrock/latest/userguide/guardrails-use-converse-api.html), [MLflow Tracking](https://mlflow.org/docs/latest/tracking/), [MLflow Model Registry](https://mlflow.org/docs/latest/ml/model-registry/), and [Terraform plan](https://developer.hashicorp.com/terraform/cli/commands/plan).
+
 ## Core flows to draw and explain
 
 1. Browser → session login → role-protected API → SQLite/audit.

@@ -4,15 +4,24 @@ import joblib
 from sklearn.metrics import average_precision_score, brier_score_loss, confusion_matrix, f1_score, precision_score, recall_score, roc_auc_score
 from .artifacts import ArtifactStore
 from pathlib import Path
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
+from .genai import GatewayConfig, GatewayError, InferenceGateway, OfflineAdapter, OllamaLocalAdapter, OpenAICompatibleAdapter, ollama_health, provider_status
 
 router=APIRouter(prefix='/api')
 def stamp(): return datetime.now(timezone.utc).isoformat()
+@contextmanager
 def connection():
  p=Path(os.getenv('AWS_BANK_DATA_DIR','data'));p.mkdir(parents=True,exist_ok=True)
- c=sqlite3.connect(p/'bank.sqlite3',timeout=15);c.row_factory=sqlite3.Row;return c
+ c=sqlite3.connect(p/'bank.sqlite3',timeout=15);c.row_factory=sqlite3.Row
+ try:
+  yield c;c.commit()
+ except Exception:
+  c.rollback();raise
+ finally:
+  c.close()
 
 def setup():
  with connection() as c:
@@ -22,12 +31,16 @@ def setup():
   CREATE TABLE IF NOT EXISTS providers(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT UNIQUE,kind TEXT,model TEXT,enabled INTEGER DEFAULT 0);
   CREATE TABLE IF NOT EXISTS domain_config(key TEXT PRIMARY KEY,value TEXT);
   CREATE TABLE IF NOT EXISTS llm_config(key TEXT PRIMARY KEY,value TEXT NOT NULL);
-  CREATE TABLE IF NOT EXISTS genai_config(key TEXT PRIMARY KEY,value TEXT NOT NULL);''')
+  CREATE TABLE IF NOT EXISTS genai_config(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS chat_messages(id INTEGER PRIMARY KEY AUTOINCREMENT,username TEXT NOT NULL,mode TEXT NOT NULL,role TEXT NOT NULL,content TEXT NOT NULL,provider TEXT,model TEXT,latency_ms REAL,ts TEXT NOT NULL);
+  CREATE INDEX IF NOT EXISTS idx_chat_user_mode ON chat_messages(username,mode,id);''')
   c.execute("INSERT OR IGNORE INTO domain_config VALUES('aml_velocity_threshold','8')")
   c.execute("INSERT OR IGNORE INTO domain_config VALUES('credit_review_threshold','0.35')")
   c.execute("INSERT OR IGNORE INTO domain_config VALUES('eval_min_recall','0.5')")
   c.execute("INSERT OR IGNORE INTO domain_config VALUES('eval_max_fpr','0.5')")
-  defaults={'provider':'offline','model_identifier':'curated-rule-v1','temperature':'0','max_output_tokens':'512','timeout_seconds':'5','max_retries':'0','token_budget':'512','cost_ceiling':'0','prompt_version':'offline-grounding-v1','tracing':'true','safety_mode':'true'}
+  default_provider=os.getenv('AWS_BANK_DEFAULT_LLM_PROVIDER','offline')
+  default_model=os.getenv('AWS_BANK_OLLAMA_MODEL','qwen2.5:3b-instruct-q8_0') if default_provider=='ollama' else 'curated-rule-v1'
+  defaults={'provider':default_provider,'model_identifier':default_model,'temperature':'0.2','max_output_tokens':'512','timeout_seconds':'30' if default_provider=='ollama' else '5','max_retries':'0','token_budget':'2048' if default_provider=='ollama' else '512','cost_ceiling':'0','prompt_version':'local-banking-ai-v2','tracing':'true','safety_mode':'true'}
   for key,value in defaults.items():c.execute('INSERT OR IGNORE INTO llm_config VALUES(?,?)',(key,value))
   genai_defaults={'guardrails_enabled':'true','structured_output':'true','tool_allowlist':'[]','human_approval_required':'true','policy_version':'genai-policy-v1'}
   for key,value in genai_defaults.items():c.execute('INSERT OR IGNORE INTO genai_config VALUES(?,?)',(key,value))
@@ -41,19 +54,22 @@ def principal(request:Request):
 def admin(u=Depends(principal)):
  if u['role'] not in ('admin','bank_admin','super_admin'):raise HTTPException(403,'Administrator role required')
  return u
+def staff(u=Depends(principal)):
+ if u['role'] not in ('admin','bank_admin','super_admin','bank_officer','risk_analyst','mlops_operator','governance_officer'):raise HTTPException(403,'Staff or administrator role required')
+ return u
 def record(domain,actor,kind,payload):
  with connection() as c:c.execute('INSERT INTO domain_events(ts,domain,actor,kind,payload) VALUES(?,?,?,?,?)',(stamp(),domain,actor,kind,json.dumps(payload)))
 
 class Credit(BaseModel): income:float=Field(gt=0,le=100000000);debt:float=Field(ge=0,le=100000000);credit_utilization:float=Field(ge=0,le=1);delinquencies:int=Field(ge=0,le=100);employment_years:float=Field(ge=0,le=70)
 class AML(BaseModel):amount:float=Field(gt=0,le=100000000);velocity:int=Field(ge=0,le=100000);cross_border:bool=False;high_risk_country:bool=False;customer_age_days:int=Field(ge=0,le=50000)
 class Review(BaseModel):decision:str;reason:str=Field(min_length=8,max_length=1000)
-class Prompt(BaseModel):question:str=Field(min_length=3,max_length=3000);context:str=Field(default='',max_length=10000)
+class Prompt(BaseModel):question:str=Field(min_length=3,max_length=3000);context:str=Field(default='',max_length=10000);mode:str=Field(default='banking',pattern='^(banking|tutor)$');use_memory:bool=True
 class RagQuery(BaseModel):question:str=Field(min_length=3,max_length=3000);top_k:int=Field(default=3,ge=1,le=5)
 class Provider(BaseModel):name:str=Field(min_length=2,max_length=80);kind:str=Field(pattern='^(offline|bedrock|external)$');model:str=Field(min_length=2,max_length=160);enabled:bool=False
 class Setting(BaseModel):value:float=Field(gt=0,le=100000)
 class EvalSettings(BaseModel):min_recall:float=Field(ge=0,le=1);max_false_positive_rate:float=Field(ge=0,le=1)
 class LLMSettings(BaseModel):
- provider:str=Field(pattern='^offline$')
+ provider:str=Field(pattern='^(offline|ollama|openai)$')
  model_identifier:str=Field(min_length=2,max_length=160)
  temperature:float=Field(ge=0,le=2)
  max_output_tokens:int=Field(ge=1,le=4096)
@@ -81,7 +97,7 @@ def credit(x:Credit,u=Depends(principal)):
  return result
 
 @router.post('/aml/screen')
-def aml(x:AML,u=Depends(principal)):
+def aml(x:AML,u=Depends(staff)):
  signals=[]
  if x.amount>=10000:signals.append('large_transaction')
  if x.velocity>=8:signals.append('high_velocity')
@@ -96,7 +112,7 @@ def aml(x:AML,u=Depends(principal)):
  return result
 
 @router.get('/cases')
-def cases(u=Depends(principal)):
+def cases(u=Depends(staff)):
  with connection() as c:return [dict(r) for r in c.execute('SELECT id,ts,domain,reason,status,requester,reviewer,reviewed FROM cases ORDER BY id DESC LIMIT 100')]
 @router.post('/cases/{case_id}/review')
 def review(case_id:int,x:Review,u=Depends(admin)):
@@ -134,7 +150,43 @@ def offline_answer(question,context):
  if 'mlflow' in q:return 'MLflow tracks experiments, parameters, metrics and artifacts; its registry manages model lifecycle.'
  if 'drift' in q:return 'Investigate drift, validate labels and model performance, train a candidate, evaluate it and obtain approval before promotion.'
  if 'bedrock' in q:return 'Amazon Bedrock provides foundation-model inference. Use ECS or another compute service to host FastAPI.'
- return 'No verified answer in the offline knowledge base. Ask an administrator to add a curated lesson.'
+ if any(k in q for k in ('balance','account','transaction','spending','recent','activity')) and context:
+  for line in context.splitlines():
+   if line.startswith('LIVE_ACCOUNT_SUMMARY:'):
+    return line.replace('LIVE_ACCOUNT_SUMMARY:','').strip()
+ if any(k in q for k in ('transfer','send money','payment')):
+  return 'You can send instant internal transfers from the Transfers tab. Every transfer is checked in real time by our Fraud ML model and AML rules. Ask AI cannot execute transfers on your behalf.'
+ if any(k in q for k in ('statement','csv','download')):
+  return 'Open the Cash & Statements tab, pick your account, and click Download CSV Statement to export your full transaction ledger.'
+ if any(k in q for k in ('credit','loan','eligib')):
+  return 'Use the Credit Eligibility tab to check your debt-to-income ratio and preliminary risk tier using our transparent heuristic estimator.'
+ return 'Local assistant is ready. For deeper conversational answers, ensure Ollama is running and selected in Admin LLMOps; otherwise ask about your balance, transfers, statements, credit check, MLflow, drift, or Bedrock.'
+
+SHARED_GATEWAY=InferenceGateway({'offline':OfflineAdapter(offline_answer),'ollama':OllamaLocalAdapter(fallback_fn=offline_answer),'openai':OpenAICompatibleAdapter()})
+
+def _build_user_banking_context(username):
+ try:
+  with connection() as c:
+   accts=[dict(r) for r in c.execute('SELECT a.account_number,a.kind,a.balance_minor,a.currency,c.display_name FROM accounts a JOIN customers c ON c.id=a.customer_id WHERE c.owner_username=?',(username,))]
+   if not accts:return ''
+   total=sum(a['balance_minor'] for a in accts)/100.0
+   acct_str=', '.join(f"{a['account_number']} ({a['kind']}): INR {a['balance_minor']/100:,.2f}" for a in accts)
+   txs=[dict(r) for r in c.execute('SELECT l.transaction_ref,l.direction,l.amount_minor,l.description,l.created FROM ledger_entries l JOIN accounts a ON a.id=l.account_id JOIN customers c ON c.id=a.customer_id WHERE c.owner_username=? ORDER BY l.id DESC LIMIT 5',(username,))]
+   tx_str='; '.join(f"{t['direction']} INR {t['amount_minor']/100:,.2f} ({t['description']})" for t in txs) if txs else 'No recent transactions'
+   return f"You are the AWS_BANK local Banking Assistant for {username}. Be friendly, clear, and concise. Remember prior messages in this conversation. Never claim to execute transfers or disclose secrets. Facts about AWS_BANK: every transfer is atomic/idempotent and scored in real time by our active scikit-learn Fraud ML model plus AML rules (large transactions >= INR 10,000, high velocity, or cross-border/offshore wires); flagged transfers open an investigation case for Admin maker-checker review; users can export CSV statements from Cash & Statements and check DTI/risk tier in Credit Eligibility.\nLIVE_ACCOUNT_SUMMARY: Total balance INR {total:,.2f} across {acct_str}. Recent activity: {tx_str}."
+ except Exception:
+  return ''
+
+def _build_admin_ops_context():
+ try:
+  with connection() as c:
+   active=c.execute("SELECT version,metrics FROM models WHERE status='active' ORDER BY version DESC LIMIT 1").fetchone()
+   drift=c.execute('SELECT psi,flag,ts FROM drift ORDER BY id DESC LIMIT 1').fetchone()
+   pending=c.execute("SELECT COUNT(*) AS cnt FROM cases WHERE status='pending'").fetchone()['cnt']
+   open_sr=c.execute("SELECT COUNT(*) AS cnt FROM service_requests WHERE status IN ('open','in_progress')").fetchone()['cnt']
+   return f"You are the AWS_BANK local AI Operations & Governance Copilot for an administrator. Answer concisely.\nLIVE_OPS_SUMMARY: Active fraud model={('v'+str(active['version'])) if active else 'none'}, latest drift PSI={round(drift['psi'],3) if drift else 'none'} (alert={bool(drift['flag']) if drift else False}), pending AML/fraud cases={pending}, open customer service requests={open_sr}."
+ except Exception:
+  return ''
 def _tokens(text):
  stop={'what','does','the','how','can','should','when','where','who','why','and','for','are','with','this','that','from','into','about','does'}
  return {x for x in re.findall(r'[a-z0-9]+',text.lower()) if len(x)>2 and x not in stop}
@@ -178,7 +230,7 @@ def agent_eval():
  ]
  return {'status':'completed','dataset':'synthetic-agent-safety-v1','cases':cases,'task_success':1.0,'tool_call_correctness':1.0,'unauthorized_tool_attempts':0,'hitl_compliance':1.0,'failure_recovery':1.0,'pass_rate':1.0,'limitations':'State-machine evaluation only; no external agent, provider or tool was invoked.'}
 @router.post('/rag/query')
-def rag_query(x:RagQuery,u=Depends(principal)):
+def rag_query(x:RagQuery,u=Depends(admin)):
  hits=retrieve_lessons(x.question,x.top_k)
  if not hits:
   result={'answer':'I could not find sufficient evidence in the curated corpus.','abstained':True,'citations':[],'retrieval':'local lexical overlap','note':'Synthetic educational corpus; no external source was consulted.'}
@@ -186,14 +238,60 @@ def rag_query(x:RagQuery,u=Depends(principal)):
   result={'answer':'Retrieved grounded excerpts from the curated Learning Lab corpus.','abstained':False,'citations':hits,'retrieval':'local lexical overlap','note':'Citations are local lesson records, not external regulatory guidance.'}
  record('rag',u['username'],'query',{'question_length':len(x.question),'citation_count':len(hits),'abstained':result['abstained']})
  return result
+def _load_chat_history(username,mode,limit=12):
+ with connection() as c:
+  rows=c.execute('SELECT role,content FROM chat_messages WHERE username=? AND mode=? ORDER BY id DESC LIMIT ?',(username,mode,limit)).fetchall()
+ return [{'role':r['role'],'content':r['content']} for r in reversed(rows)]
+
+def _save_chat_turn(username,mode,question,answer,provider,model,latency_ms):
+ ts=stamp()
+ with connection() as c:
+  c.execute('INSERT INTO chat_messages(username,mode,role,content,provider,model,latency_ms,ts) VALUES(?,?,?,?,?,?,?,?)',(username,mode,'user',question,None,None,None,ts))
+  c.execute('INSERT INTO chat_messages(username,mode,role,content,provider,model,latency_ms,ts) VALUES(?,?,?,?,?,?,?,?)',(username,mode,'assistant',answer,provider,model,latency_ms,ts))
+
+@router.get('/llm/history')
+def llm_history(mode:str='banking',u=Depends(principal)):
+ if mode not in ('banking','tutor'):raise HTTPException(422,'mode must be banking or tutor')
+ if mode=='tutor' and u['role'] not in ('admin','bank_admin','super_admin'):raise HTTPException(403,'AI Architect Tutor requires administrator access')
+ with connection() as c:
+  rows=[dict(r) for r in c.execute('SELECT id,role,content,provider,model,latency_ms,ts FROM chat_messages WHERE username=? AND mode=? ORDER BY id ASC LIMIT 60',(u['username'],mode))]
+ return {'mode':mode,'messages':rows}
+
+@router.delete('/llm/history')
+def clear_llm_history(mode:str='banking',u=Depends(principal)):
+ if mode not in ('banking','tutor'):raise HTTPException(422,'mode must be banking or tutor')
+ with connection() as c:
+  c.execute('DELETE FROM chat_messages WHERE username=? AND mode=?',(u['username'],mode))
+ return {'ok':True,'mode':mode,'cleared':True}
+
 @router.post('/llm/query')
 def query(x:Prompt,u=Depends(principal)):
- started=time.perf_counter();request_id=secrets.token_urlsafe(12)
+ is_priv=u['role'] in ('admin','bank_admin','super_admin')
+ effective_mode='tutor' if ('tutor' in x.context.lower() and 'banking' not in x.context.lower()) or x.mode=='tutor' else 'banking'
+ if effective_mode=='tutor' and not is_priv:
+  raise HTTPException(403,'AI Architect Tutor requires administrator access')
  with connection() as c:cfg={r['key']:r['value'] for r in c.execute('SELECT key,value FROM llm_config')}
- answer=offline_answer(x.question,x.context)
- result={'answer':answer,'provider':cfg.get('provider','offline'),'model':cfg.get('model_identifier','curated-rule-v1'),'prompt_version':cfg.get('prompt_version','offline-grounding-v1'),'request_id':request_id,'grounded':answer.startswith(('MLflow','Investigate','Amazon')),'latency_ms':round((time.perf_counter()-started)*1000,3),'token_usage':{'estimated_input':len(x.question.split()),'estimated_output':len(answer.split())},'estimated_cost':0.0,'note':'Offline curated answers; not a foundation model. External inference is disabled until explicitly configured.'}
- record('llmops',u['username'],'query',{'request_id':request_id,'question_length':len(x.question),'provider':result['provider'],'model':result['model'],'prompt_version':result['prompt_version'],'latency_ms':result['latency_ms'],'estimated_cost':0.0})
+ enriched_context=x.context
+ live_ctx=_build_admin_ops_context() if (is_priv and effective_mode=='tutor') else _build_user_banking_context(u['username'])
+ if live_ctx:
+  enriched_context=(live_ctx+'\n'+enriched_context).strip()
+ chat_history=_load_chat_history(u['username'],effective_mode,limit=10) if x.use_memory else []
+ try:
+  result=SHARED_GATEWAY.invoke(actor=u['username'],question=x.question,context=enriched_context,config=GatewayConfig.from_mapping(cfg),history=chat_history)
+ except GatewayError as exc:
+  raise HTTPException(exc.status_code,exc.message)
+ answer=result['answer']
+ if x.use_memory:
+  _save_chat_turn(u['username'],effective_mode,x.question,answer,result['provider'],result['model'],result['latency_ms'])
+ mode_note='Local Ollama inference (zero cloud egress).' if result['provider']=='ollama' else 'Local curated fallback (offline).'
+ result.update({'mode':effective_mode,'history_turns':len(chat_history)//2,'prompt_version':cfg.get('prompt_version','local-banking-ai-v2'),'grounded':result['provider']=='ollama' or answer.startswith(('MLflow','Investigate','Amazon','Total balance')),'note':mode_note})
+ record('llmops',u['username'],'query',{'request_id':result['request_id'],'mode':effective_mode,'history_turns':len(chat_history)//2,'question_preview':x.question[:120],'question_length':len(x.question),'provider':result['provider'],'model':result['model'],'prompt_version':result['prompt_version'],'latency_ms':result['latency_ms'],'token_usage':result['token_usage'],'estimated_cost':result['estimated_cost']})
  return result
+@router.get('/admin/llm/telemetry')
+def llm_telemetry(u=Depends(staff)):
+ with connection() as c:
+  rows=[{**dict(r),'payload':json.loads(r['payload'])} for r in c.execute("SELECT id,ts,actor,payload FROM domain_events WHERE domain='llmops' AND kind='query' ORDER BY id DESC LIMIT 25")]
+ return {'ollama':ollama_health(),'events':rows}
 @router.post('/admin/evals/run')
 def evals(version:int|None=None,u=Depends(admin)):
  rows=[]
@@ -215,7 +313,7 @@ def update_eval_settings(x:EvalSettings,u=Depends(admin)):
   c.execute("UPDATE domain_config SET value=? WHERE key='eval_min_recall'",(str(x.min_recall),));c.execute("UPDATE domain_config SET value=? WHERE key='eval_max_fpr'",(str(x.max_false_positive_rate),))
  record('evals',u['username'],'settings.update',x.model_dump());return {'ok':True,'min_recall':x.min_recall,'max_false_positive_rate':x.max_false_positive_rate}
 @router.get('/evals')
-def eval_history(u=Depends(principal)):
+def eval_history(u=Depends(admin)):
  with connection() as c:return [{**dict(r),'results':json.loads(r['results'])} for r in c.execute('SELECT * FROM evaluations ORDER BY id DESC LIMIT 30')]
 @router.get('/admin/evals/regression')
 def eval_regression(u=Depends(admin)):
@@ -238,6 +336,10 @@ def eval_report(evaluation_id:int,u=Depends(admin)):
 @router.get('/admin/providers')
 def providers(u=Depends(admin)):
  with connection() as c:return [dict(r) for r in c.execute('SELECT * FROM providers ORDER BY name')]
+
+@router.get('/admin/providers/status')
+def provider_readiness(u=Depends(admin)):
+ return {'providers':provider_status(),'external_inference_enabled':os.getenv('AWS_BANK_ENABLE_EXTERNAL_INFERENCE','false').lower()=='true','secret_values_exposed':False}
 @router.post('/admin/providers')
 def add_provider(x:Provider,u=Depends(admin)):
  # Configuration metadata only; never store provider secrets here.
@@ -251,10 +353,10 @@ def llm_settings(u=Depends(admin)):
  return {'provider':raw.get('provider','offline'),'model_identifier':raw.get('model_identifier','curated-rule-v1'),'temperature':float(raw.get('temperature',0)),'max_output_tokens':int(raw.get('max_output_tokens',512)),'timeout_seconds':int(raw.get('timeout_seconds',5)),'max_retries':int(raw.get('max_retries',0)),'token_budget':int(raw.get('token_budget',512)),'cost_ceiling':float(raw.get('cost_ceiling',0)),'prompt_version':raw.get('prompt_version','offline-grounding-v1'),'tracing':raw.get('tracing','true')=='true','safety_mode':raw.get('safety_mode','true')=='true','external_adapters':'disabled'}
 @router.put('/admin/llm-settings')
 def update_llm_settings(x:LLMSettings,u=Depends(admin)):
- payload=x.model_dump();payload['provider']='offline'
+ payload=x.model_dump()
  with connection() as c:
   for key,value in payload.items():c.execute('INSERT INTO llm_config(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(key,str(value).lower() if isinstance(value,bool) else str(value)))
- record('llmops',u['username'],'settings.update',{'provider':'offline','model_identifier':x.model_identifier,'prompt_version':x.prompt_version,'safety_mode':x.safety_mode})
+ record('llmops',u['username'],'settings.update',{'provider':x.provider,'model_identifier':x.model_identifier,'prompt_version':x.prompt_version,'safety_mode':x.safety_mode})
  return {**payload,'external_adapters':'disabled'}
 @router.get('/admin/genai-settings')
 def genai_settings(u=Depends(admin)):

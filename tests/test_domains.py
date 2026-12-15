@@ -8,8 +8,8 @@ def test_banking_workflows():
   os.environ['AWS_BANK_ARTIFACT_DIR']=root+'/artifacts'
   os.environ['AWS_BANK_BOOTSTRAP_PASSWORD']='local-test-password-123'
   import app.main as main
-  main.DATA=Path(root)/"data";main.DATA.mkdir()
-  main.ART=Path(root)/"artifacts";main.ART.mkdir()
+  main.DATA=Path(root)/"data";main.DATA.mkdir(parents=True,exist_ok=True)
+  main.ART=Path(root)/"artifacts";main.ART.mkdir(parents=True,exist_ok=True)
   main.DB=main.DATA/"bank.sqlite3"
   app=main.app
   with TestClient(app) as client:

@@ -1,4 +1,5 @@
 .git
+.archify
 .env
 .venv
 __pycache__
